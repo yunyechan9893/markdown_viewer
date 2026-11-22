@@ -77,6 +77,15 @@ const isDirty = () => currentText() !== savedText;
 
 const md = new MarkdownIt({ html: true, linkify: true });
 
+// 블록마다 원문 몇 번째 줄에서 왔는지 적어 둔다. 분할 화면에서 두 쪽의 스크롤을 맞출 때 쓴다.
+md.core.ruler.push("source_line", (state) => {
+  for (const t of state.tokens) {
+    if (t.map && (t.nesting === 1 || t.type === "fence" || t.type === "code_block" || t.type === "hr")) {
+      t.attrSet("data-line", String(t.map[0]));
+    }
+  }
+});
+
 // DOMPurify 기본 허용 주소에 "C:/…" 같은 윈도우 드라이브 경로를 더한다. (기본값은 이 경로의 src를 지워 버린다.)
 const ALLOWED_URI =
   /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix):|[a-z]:[\\/]|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
@@ -84,11 +93,17 @@ const ALLOWED_URI =
 function render() {
   let html = md.render(currentText());
   // 할 일 목록: "- [ ] 일" / "- [x] 일"을 체크 상자로 바꾼다.
-  html = html.replace(/<li>(\s*<p>)?\[([ xX])\][ \t]/g, (_m, p: string | undefined, mark: string) =>
-    `<li class="task">${p ?? ""}<input type="checkbox" disabled${mark === " " ? "" : " checked"}> `,
+  html = html.replace(
+    /<li( data-line="\d+")?>(\s*<p[^>]*>)?\[([ xX])\][ \t]/g,
+    (_m, line: string | undefined, p: string | undefined, mark: string) =>
+      `<li class="task"${line ?? ""}>${p ?? ""}<input type="checkbox" disabled${mark === " " ? "" : " checked"}> `,
   );
   previewEl.innerHTML = DOMPurify.sanitize(html, { ALLOWED_URI_REGEXP: ALLOWED_URI });
-  for (const img of previewEl.querySelectorAll("img")) resolveImage(img);
+  for (const img of previewEl.querySelectorAll("img")) {
+    img.addEventListener("load", () => syncFrom(scrollDriver));
+    resolveImage(img);
+  }
+  syncFrom(scrollDriver);
 }
 
 // 내 컴퓨터에 있는 그림은 문서 위치를 기준으로 경로를 찾아 보여 준다.
@@ -149,6 +164,65 @@ previewEl.addEventListener("click", (e) => {
   if (/^(https?:|mailto:)/i.test(href)) openUrl(href);
 });
 
+// ---------- 분할 화면 스크롤 맞추기 ----------
+
+const editorScroller = view.scrollDOM;
+const previewScroller = previewEl.parentElement as HTMLElement;
+type Side = "editor" | "preview";
+// 사람이 지금 다루고 있는 쪽. 이쪽이 움직이면 다른 쪽을 따라오게 하고, 따라오는 쪽의 스크롤은 무시한다.
+let scrollDriver: Side = "editor";
+
+// 원문 줄과 미리보기 블록의 위치를 짝지어 [편집기 스크롤, 미리보기 스크롤] 목록을 만든다.
+function scrollPairs(): [number, number][] {
+  const editorMax = editorScroller.scrollHeight - editorScroller.clientHeight;
+  const previewMax = previewScroller.scrollHeight - previewScroller.clientHeight;
+  const editorOffset = view.documentTop - editorScroller.getBoundingClientRect().top + editorScroller.scrollTop;
+  const previewOffset = previewScroller.scrollTop - previewScroller.getBoundingClientRect().top;
+  const doc = view.state.doc;
+  const pairs: [number, number][] = [[0, 0]];
+  for (const el of previewEl.querySelectorAll<HTMLElement>("[data-line]")) {
+    const line = Number(el.dataset.line) + 1;
+    if (line > doc.lines) continue;
+    const e = view.lineBlockAt(doc.line(line).from).top + editorOffset;
+    const p = el.getBoundingClientRect().top + previewOffset;
+    const [lastE, lastP] = pairs[pairs.length - 1];
+    if (e <= lastE || p <= lastP || e >= editorMax || p >= previewMax) continue;
+    pairs.push([e, p]);
+  }
+  pairs.push([Math.max(editorMax, 0), Math.max(previewMax, 0)]);
+  return pairs;
+}
+
+function syncFrom(source: Side) {
+  if (mainEl.dataset.mode !== "split") return;
+  const from = source === "editor" ? 0 : 1;
+  const [src, dst] = source === "editor" ? [editorScroller, previewScroller] : [previewScroller, editorScroller];
+  const pairs = scrollPairs();
+  const y = src.scrollTop;
+  let i = 1;
+  while (i < pairs.length - 1 && pairs[i][from] < y) i++;
+  const a = pairs[i - 1];
+  const b = pairs[i];
+  const span = b[from] - a[from];
+  const t = span > 0 ? Math.min(Math.max((y - a[from]) / span, 0), 1) : 0;
+  dst.scrollTop = a[1 - from] + (b[1 - from] - a[1 - from]) * t;
+}
+
+let syncFrame = 0;
+for (const [side, el] of [["editor", $("editor")], ["preview", previewScroller]] as const) {
+  const take = () => (scrollDriver = side);
+  for (const type of ["pointerenter", "pointerdown", "wheel", "keydown", "focusin", "touchstart"]) {
+    el.addEventListener(type, take, { passive: true, capture: true });
+  }
+}
+for (const [side, el] of [["editor", editorScroller], ["preview", previewScroller]] as const) {
+  el.addEventListener("scroll", () => {
+    if (scrollDriver !== side) return;
+    cancelAnimationFrame(syncFrame);
+    syncFrame = requestAnimationFrame(() => syncFrom(side));
+  });
+}
+
 // ---------- 보기 방식 ----------
 
 const segButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".seg button"));
@@ -160,6 +234,7 @@ function setMode(mode: Mode) {
     localStorage.setItem("mode", mode);
   } catch {}
   if (mode !== "preview") view.focus();
+  requestAnimationFrame(() => syncFrom(scrollDriver));
 }
 
 for (const b of segButtons) b.addEventListener("click", () => setMode(b.dataset.mode as Mode));
