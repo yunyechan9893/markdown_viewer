@@ -137,7 +137,8 @@ button:focus-visible { outline: 2px solid var(--colorPrimary); outline-offset: 1
 .editor .cm-lineNumbers .cm-gutterElement { min-width: 44px; padding: 0 4px 0 0; }
 .editor .cm-activeLineGutter { background: transparent; color: var(--colorText); font-weight: 600; }
 .editor .cm-activeLine { background: var(--colorFillTertiary); }
-.editor .cm-content { padding: 0 24px 0 8px; caret-color: var(--colorText); }
+/* 마지막 줄 아래로도 스크롤할 자리를 둔다. 커서 아래 여백(main.ts의 BOTTOM_GAP)과 짝을 이룬다. */
+.editor .cm-content { padding: 0 24px 120px 8px; caret-color: var(--colorText); }
 .editor .cm-cursor { border-left-color: var(--colorText); border-left-width: 2px; }
 .editor .cm-selectionBackground,
 .editor .cm-focused .cm-selectionBackground { background: var(--selection) !important; }

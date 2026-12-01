@@ -1,4 +1,4 @@
-import { EditorState } from "@codemirror/state";
+import { EditorState, Prec } from "@codemirror/state";
 import {
   EditorView,
   drawSelection,
@@ -9,7 +9,7 @@ import {
 } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import MarkdownIt from "markdown-it";
 import DOMPurify from "dompurify";
@@ -46,16 +46,44 @@ const highlight = HighlightStyle.define([
   { tag: tags.quote, color: "var(--colorTextSecondary)" },
 ]);
 
+// 들여쓰기나 목록 기호("1. ", "- ", "> ")만 남은 줄에서 Enter를 누르면 새 줄을 만들지 않고 그 줄을 비운다.
+// 마크다운 기본 동작은 이 경우 빈 줄을 하나 더 넣거나 바깥 목록 기호를 다시 붙여서, 목록을 끝내고 싶을 때 불편하다.
+const MARKUP_ONLY = /^[ \t]*(?:>[ \t]*)*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]*)?)?$/;
+
+function clearMarkupLine(view: EditorView) {
+  const { state } = view;
+  const range = state.selection.main;
+  if (state.selection.ranges.length > 1 || !range.empty) return false;
+  const line = state.doc.lineAt(range.head);
+  if (line.length === 0 || !MARKUP_ONLY.test(line.text)) return false;
+  const node = syntaxTree(state).resolveInner(line.from, 1);
+  for (let n: typeof node | null = node; n; n = n.parent) {
+    if (n.name === "FencedCode" || n.name === "CodeBlock") return false;
+  }
+  view.dispatch({
+    changes: { from: line.from, to: line.to },
+    selection: { anchor: line.from },
+    scrollIntoView: true,
+    userEvent: "delete",
+  });
+  return true;
+}
+
+// 글이 창 맨 아래에 붙지 않도록, 커서 아래로 늘 이만큼의 여백을 둔다. 창이 작으면 높이의 1/3까지만.
+const BOTTOM_GAP = 120;
+
 const extensions = [
   lineNumbers(),
   highlightActiveLineGutter(),
   highlightActiveLine(),
   drawSelection(),
   history(),
+  Prec.highest(keymap.of([{ key: "Enter", run: clearMarkupLine }])),
   keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
   markdown({ base: markdownLanguage }),
   syntaxHighlighting(highlight),
   EditorView.lineWrapping,
+  EditorView.scrollMargins.of((v) => ({ bottom: Math.min(BOTTOM_GAP, v.scrollDOM.clientHeight / 3) })),
   EditorView.contentAttributes.of({ spellcheck: "false", "aria-label": "마크다운 원문" }),
   EditorView.updateListener.of((u) => {
     if (u.docChanged) {
