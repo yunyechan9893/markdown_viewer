@@ -1,6 +1,11 @@
-import { EditorState, Prec } from "@codemirror/state";
+import { EditorState, Line, Prec, RangeSetBuilder, Text, countColumn } from "@codemirror/state";
 import {
+  Decoration,
+  type DecorationSet,
   EditorView,
+  ViewPlugin,
+  type ViewUpdate,
+  WidgetType,
   drawSelection,
   highlightActiveLine,
   highlightActiveLineGutter,
@@ -55,11 +60,7 @@ function clearMarkupLine(view: EditorView) {
   const range = state.selection.main;
   if (state.selection.ranges.length > 1 || !range.empty) return false;
   const line = state.doc.lineAt(range.head);
-  if (line.length === 0 || !MARKUP_ONLY.test(line.text)) return false;
-  const node = syntaxTree(state).resolveInner(line.from, 1);
-  for (let n: typeof node | null = node; n; n = n.parent) {
-    if (n.name === "FencedCode" || n.name === "CodeBlock") return false;
-  }
+  if (line.length === 0 || !MARKUP_ONLY.test(line.text) || inCode(state, line.from)) return false;
   view.dispatch({
     changes: { from: line.from, to: line.to },
     selection: { anchor: line.from },
@@ -68,6 +69,226 @@ function clearMarkupLine(view: EditorView) {
   });
   return true;
 }
+
+// 번호만 있는 빈 줄("   1. ")에서 "-" "*" "+"를 치면 "1.-"로 붙이지 않고, 같은 깊이의 글머리 항목으로 바꾼다.
+// 편집기에는 번호가 "a."처럼 그려져 있어서 번호를 지우고 다시 치기가 번거롭다.
+const EMPTY_ORDERED = /^([ \t]*)\d{1,9}[.)][ \t]+$/;
+
+const bulletFromEmptyItem = EditorView.inputHandler.of((view, from, to, text) => {
+  const { state } = view;
+  if (!/^[-+*]$/.test(text) || from !== to || state.selection.ranges.length > 1) return false;
+  const line = state.doc.lineAt(from);
+  const m = EMPTY_ORDERED.exec(line.text);
+  if (!m || from !== line.to || inCode(state, line.from)) return false;
+  const insert = `${text} `;
+  view.dispatch({
+    changes: { from: line.from + m[1].length, to: line.to, insert },
+    selection: { anchor: line.from + m[1].length + insert.length },
+    userEvent: "input.type",
+  });
+  return true;
+});
+
+function inCode(state: EditorState, pos: number) {
+  const node = syntaxTree(state).resolveInner(pos, 1);
+  for (let n: typeof node | null = node; n; n = n.parent) {
+    if (n.name === "FencedCode" || n.name === "CodeBlock") return true;
+  }
+  return false;
+}
+
+// 목록 항목 줄. indent는 기호 앞 칸 수, num은 번호(글머리 기호면 null), mark는 "." ")" "-" 같은 기호,
+// prefix는 기호와 뒤 공백까지의 글자 수, content는 본문이 시작하는 칸이다.
+type ListItem = { indent: number; num: number | null; mark: string; prefix: number; content: number };
+const LIST_ITEM = /^([ \t]*)(?:(\d{1,9})([.)])|([-+*]))(?:([ \t]+)|$)/;
+
+function listItem(text: string): ListItem | null {
+  const m = LIST_ITEM.exec(text);
+  if (!m) return null;
+  const indent = countColumn(m[1], 4);
+  const marker = m[2] ? m[2].length + 1 : 1;
+  const space = m[5] ? countColumn(m[5], 4) : 1;
+  return {
+    indent,
+    num: m[2] ? Number(m[2]) : null,
+    mark: m[3] ?? m[4],
+    prefix: m[0].length,
+    content: indent + marker + (space <= 4 ? space : 1),
+  };
+}
+
+// 위로 올라가며 목록 항목을 하나씩 돌려준다. 들여쓰지 않은 일반 글을 만나면 목록이 끝난 것으로 본다.
+function* itemsAbove(doc: Text, lineNo: number) {
+  for (let n = lineNo - 1; n >= 1; n--) {
+    const text = doc.line(n).text;
+    const item = listItem(text);
+    if (item) yield item;
+    else if (/^\S/.test(text)) return;
+  }
+}
+
+function listLineAt(state: EditorState) {
+  const range = state.selection.main;
+  if (state.selection.ranges.length > 1) return null;
+  const line = state.doc.lineAt(range.from);
+  if (range.to > line.to) return null;
+  const item = listItem(line.text);
+  return item && !inCode(state, line.from) ? { line, item } : null;
+}
+
+function setItemPrefix(view: EditorView, line: Line, item: ListItem, indent: number, mark: string) {
+  const prefix = " ".repeat(indent) + mark + " ";
+  const move = (pos: number) => line.from + Math.max(prefix.length, pos - line.from + prefix.length - item.prefix);
+  const { anchor, head } = view.state.selection.main;
+  view.dispatch({
+    changes: { from: line.from, to: line.from + item.prefix, insert: prefix },
+    selection: { anchor: move(anchor), head: move(head) },
+    userEvent: "input.indent",
+  });
+  return true;
+}
+
+// 목록 줄에서 Tab: 바로 위 같은 단계 항목의 본문 자리까지 들여써서 그 아래 단계로 넣는다.
+// 그냥 두 칸만 들이면 "1. " 아래로는 들어가지 않아(세 칸이 필요하다) 미리보기에서 단계가 생기지 않는다.
+function indentListItem(view: EditorView) {
+  const at = listLineAt(view.state);
+  if (!at) return false;
+  const { line, item } = at;
+  const doc = view.state.doc;
+  let prev: ListItem | null = null;
+  for (const it of itemsAbove(doc, line.number)) {
+    if (it.indent < item.indent) break;
+    if (it.indent === item.indent) {
+      prev = it;
+      break;
+    }
+  }
+  if (!prev) return true; // 같은 단계의 첫 항목은 더 들어갈 곳이 없다.
+  const indent = prev.content;
+  // 새 단계에 이미 번호 항목이 있으면 그다음 번호를, 없으면 1부터 붙인다.
+  let num = 1;
+  for (const it of itemsAbove(doc, line.number)) {
+    if (it.indent < indent) break;
+    if (it.indent === indent) {
+      if (it.num !== null) num = it.num + 1;
+      break;
+    }
+  }
+  return setItemPrefix(view, line, item, indent, item.num === null ? item.mark : `${num}${item.mark}`);
+}
+
+// 목록 줄에서 Shift+Tab: 한 단계 위 항목과 같은 자리로 꺼내고, 그 항목의 기호(번호면 다음 번호)를 따른다.
+function outdentListItem(view: EditorView) {
+  const at = listLineAt(view.state);
+  if (!at) return false;
+  const { line, item } = at;
+  for (const parent of itemsAbove(view.state.doc, line.number)) {
+    if (parent.indent >= item.indent) continue;
+    const mark = parent.num === null ? parent.mark : `${parent.num + 1}${parent.mark}`;
+    return setItemPrefix(view, line, item, parent.indent, mark);
+  }
+  return false;
+}
+
+// ---------- 목록 기호 모양 ----------
+// 단계가 깊어질 때마다 번호·기호 모양을 바꾸고, 표 끝까지 가면 처음부터 되풀이한다.
+// 번호 단계는 위쪽 번호 목록 수만, 글머리 단계는 위쪽 글머리 목록 수만 센다. 미리보기와 편집기가 같은 표를 쓴다.
+// "circled"는 style.css의 @counter-style로 정의했다.
+const ORDERED_STYLES = ["decimal", "lower-alpha", "lower-roman", "hangul", "circled"];
+const BULLET_STYLES = ["disc", "circle", "square"];
+const BULLET_GLYPHS = ["•", "◦", "▪"];
+
+const ROMAN: [number, string][] = [
+  [1000, "m"], [900, "cm"], [500, "d"], [400, "cd"], [100, "c"], [90, "xc"],
+  [50, "l"], [40, "xl"], [10, "x"], [9, "ix"], [5, "v"], [4, "iv"], [1, "i"],
+];
+
+// a, b, …, z, aa, ab … 처럼 글자를 이어 붙여 센다. (CSS의 alphabetic 방식과 같다.)
+function alphabetic(n: number, symbols: string) {
+  let s = "";
+  for (; n > 0; n = Math.floor((n - 1) / symbols.length)) s = symbols[(n - 1) % symbols.length] + s;
+  return s;
+}
+
+function orderedLabel(n: number, depth: number) {
+  const style = ORDERED_STYLES[depth % ORDERED_STYLES.length];
+  if (n < 1 || n > 3999) return `${n}.`;
+  if (style === "lower-alpha") return `${alphabetic(n, "abcdefghijklmnopqrstuvwxyz")}.`;
+  if (style === "hangul") return `${alphabetic(n, "가나다라마바사아자차카타파하")}.`;
+  if (style === "circled") return n <= 20 ? String.fromCharCode(0x2460 + n - 1) : `${n}.`;
+  if (style === "lower-roman") {
+    let s = "";
+    for (const [value, letters] of ROMAN) for (; n >= value; n -= value) s += letters;
+    return `${s}.`;
+  }
+  return `${n}.`;
+}
+
+class ListMarkWidget extends WidgetType {
+  constructor(readonly label: string) {
+    super();
+  }
+  eq(other: ListMarkWidget) {
+    return other.label === this.label;
+  }
+  toDOM() {
+    const span = document.createElement("span");
+    span.className = "cm-list-mark";
+    span.textContent = this.label;
+    return span;
+  }
+}
+
+// 편집기에서도 미리보기와 같은 기호가 보이도록, 원문의 "1." "-"를 화면에서만 바꿔 그린다. 파일 내용은 그대로다.
+function listMarkDecorations(view: EditorView) {
+  const builder = new RangeSetBuilder<Decoration>();
+  const { state } = view;
+  let last = -1;
+  for (const { from, to } of view.visibleRanges) {
+    syntaxTree(state).iterate({
+      from,
+      to,
+      enter: (ref) => {
+        if (ref.name !== "ListMark" || ref.from <= last) return;
+        const item = ref.node.parent;
+        const list = item?.parent;
+        if (!item || !list) return;
+        let depth = 0;
+        for (let p = list.parent; p; p = p.parent) if (p.name === list.name) depth++;
+        let label: string;
+        if (list.name === "OrderedList") {
+          if (depth % ORDERED_STYLES.length === 0) return; // 숫자 단계는 원문 그대로 둔다.
+          const firstMark = list.getChild("ListItem")?.getChild("ListMark");
+          const start = firstMark ? parseInt(state.sliceDoc(firstMark.from, firstMark.to), 10) : 1;
+          let index = 0;
+          for (let sib = item.prevSibling; sib; sib = sib.prevSibling) if (sib.name === "ListItem") index++;
+          label = orderedLabel(start + index, depth);
+        } else {
+          if (/^[ \t]+\[[ xX]\]/.test(state.sliceDoc(ref.to, ref.to + 8))) return; // 할 일 항목은 그대로
+          label = BULLET_GLYPHS[depth % BULLET_GLYPHS.length];
+        }
+        builder.add(ref.from, ref.to, Decoration.replace({ widget: new ListMarkWidget(label) }));
+        last = ref.from;
+      },
+    });
+  }
+  return builder.finish();
+}
+
+const listMarks = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = listMarkDecorations(view);
+    }
+    update(u: ViewUpdate) {
+      if (u.docChanged || u.viewportChanged || syntaxTree(u.startState) !== syntaxTree(u.state)) {
+        this.decorations = listMarkDecorations(u.view);
+      }
+    }
+  },
+  { decorations: (v) => v.decorations },
+);
 
 // 글이 창 맨 아래에 붙지 않도록, 커서 아래로 늘 이만큼의 여백을 둔다. 창이 작으면 높이의 1/3까지만.
 const BOTTOM_GAP = 120;
@@ -78,9 +299,16 @@ const extensions = [
   highlightActiveLine(),
   drawSelection(),
   history(),
-  Prec.highest(keymap.of([{ key: "Enter", run: clearMarkupLine }])),
+  Prec.highest(
+    keymap.of([
+      { key: "Enter", run: clearMarkupLine },
+      { key: "Tab", run: indentListItem, shift: outdentListItem },
+    ]),
+  ),
   keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
   markdown({ base: markdownLanguage }),
+  listMarks,
+  bulletFromEmptyItem,
   syntaxHighlighting(highlight),
   EditorView.lineWrapping,
   EditorView.scrollMargins.of((v) => ({ bottom: Math.min(BOTTOM_GAP, v.scrollDOM.clientHeight / 3) })),
@@ -127,6 +355,12 @@ function render() {
       `<li class="task"${line ?? ""}>${p ?? ""}<input type="checkbox" disabled${mark === " " ? "" : " checked"}> `,
   );
   previewEl.innerHTML = DOMPurify.sanitize(html, { ALLOWED_URI_REGEXP: ALLOWED_URI });
+  for (const list of previewEl.querySelectorAll<HTMLElement>("ol, ul")) {
+    let depth = 0;
+    for (let p = list.parentElement; p && p !== previewEl; p = p.parentElement) if (p.tagName === list.tagName) depth++;
+    const styles = list.tagName === "OL" ? ORDERED_STYLES : BULLET_STYLES;
+    list.style.listStyleType = styles[depth % styles.length];
+  }
   for (const img of previewEl.querySelectorAll("img")) {
     img.addEventListener("load", () => syncFrom(scrollDriver));
     resolveImage(img);

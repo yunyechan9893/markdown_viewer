@@ -139,6 +139,7 @@ button:focus-visible { outline: 2px solid var(--colorPrimary); outline-offset: 1
 .editor .cm-activeLine { background: var(--colorFillTertiary); }
 /* 마지막 줄 아래로도 스크롤할 자리를 둔다. 커서 아래 여백(main.ts의 BOTTOM_GAP)과 짝을 이룬다. */
 .editor .cm-content { padding: 0 24px 120px 8px; caret-color: var(--colorText); }
+.editor .cm-list-mark { color: var(--colorTextSecondary); }
 .editor .cm-cursor { border-left-color: var(--colorText); border-left-width: 2px; }
 .editor .cm-selectionBackground,
 .editor .cm-focused .cm-selectionBackground { background: var(--selection) !important; }
@@ -153,6 +154,13 @@ button:focus-visible { outline: 2px solid var(--colorPrimary); outline-offset: 1
 .doc h4, .doc h5, .doc h6 { font-size: 16px; line-height: 24px; }
 .doc p, .doc ul, .doc ol, .doc blockquote, .doc pre, .doc table { margin: 0 0 16px; }
 .doc ul, .doc ol { padding-left: 24px; }
+/* 단계별 번호 모양은 main.ts의 ORDERED_STYLES가 정한다. 그중 동그라미 숫자는 기본 제공이 아니라 여기서 만든다. */
+@counter-style circled {
+  system: fixed;
+  symbols: "①" "②" "③" "④" "⑤" "⑥" "⑦" "⑧" "⑨" "⑩" "⑪" "⑫" "⑬" "⑭" "⑮" "⑯" "⑰" "⑱" "⑲" "⑳";
+  suffix: " ";
+  fallback: decimal;
+}
 .doc li.task { list-style: none; margin-left: -24px; }
 .doc li.task input { margin: 0 8px 0 0; vertical-align: -2px; }
 .doc blockquote { padding: 4px 16px; border-left: 4px solid var(--colorBorder); color: var(--colorTextSecondary); }
